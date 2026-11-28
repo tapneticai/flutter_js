@@ -32,7 +32,7 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
 
     context = JSContext(_globalContext);
 
-    _sendMessageDartFunc = _sendMessage;
+    _runtimesByContext[_globalContext.address] = this;
 
     Pointer<Utf8> funcNameCString = 'sendMessage'.toNativeUtf8();
     var functionObject = jSObjectMakeFunctionWithCallback(
@@ -58,6 +58,11 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
 
   @override
   JsEvalResult evaluate(String js, {String? sourceUrl}) {
+    // A timer or promise callback can still fire after dispose; the released
+    // context must not be touched.
+    if (_disposed) {
+      return JsEvalResult('ERROR: runtime disposed', null, isError: true);
+    }
     Pointer<Utf8> scriptCString = js.toNativeUtf8();
     Pointer<Utf8>? sourceUrlCString = sourceUrl?.toNativeUtf8();
 
@@ -74,6 +79,9 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
     calloc.free(scriptCString);
     if (sourceUrlCString != null) {
         calloc.free(sourceUrlCString as Pointer<NativeType>);
+    }
+    if (_disposed) {
+      return JsEvalResult('ERROR: runtime disposed', null, isError: true);
     }
 
     String result;
@@ -102,12 +110,16 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _runtimesByContext.remove(_globalContext.address);
+    JavascriptRuntime.channelFunctionsRegistered.remove(getEngineInstanceId());
     jSGlobalContextRelease(_globalContext);
     jSContextGroupRelease(_contextGroup);
   }
 
   @override
-  String getEngineInstanceId() => hashCode.abs().toString();
+  String getEngineInstanceId() => 'jsc$_instanceId';
 
   /// Works only for iOS & MacOS.
   @override
@@ -124,7 +136,8 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
   @override
   bool setupBridge(String channelName, Function(dynamic args) fn) {
     final channelFunctionCallbacks =
-        JavascriptRuntime.channelFunctionsRegistered[getEngineInstanceId()]!;
+        JavascriptRuntime.channelFunctionsRegistered[getEngineInstanceId()];
+    if (channelFunctionCallbacks == null) return false;
 
     if (channelFunctionCallbacks.keys.contains(channelName)) return false;
 
@@ -140,11 +153,14 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
       int argumentCount,
       Pointer<Pointer> arguments,
       Pointer<Pointer> exception) {
-    if (_sendMessageDartFunc != null) {
-      return _sendMessageDartFunc!(
-          ctx, function, thisObject, argumentCount, arguments, exception);
-    }
-    return nullptr;
+    // One native callback serves every context, so the call is routed to the
+    // runtime that owns the calling context. Upstream kept only the last
+    // runtime created and read the arguments through its context, which
+    // crashed once that runtime was disposed while an older one was alive.
+    final runtime = _runtimesByContext[jSContextGetGlobalContext(ctx).address];
+    if (runtime == null || runtime._disposed) return nullptr;
+    return runtime._sendMessage(
+        ctx, function, thisObject, argumentCount, arguments, exception);
   }
 
   String _getJsValue(Pointer jsValueRef) {
@@ -168,7 +184,13 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
     return result;
   }
 
-  static jsObject.JSObjectCallAsFunctionCallbackDart? _sendMessageDartFunc;
+  static final Map<int, JavascriptCoreRuntime> _runtimesByContext = {};
+  static int _nextInstanceId = 0;
+
+  // Channel handlers are keyed by this id; an identity hashCode can collide.
+  final int _instanceId = _nextInstanceId++;
+
+  bool _disposed = false;
 
   Pointer _sendMessage(
       Pointer ctx,
@@ -178,13 +200,15 @@ class JavascriptCoreRuntime extends JavascriptRuntime {
       Pointer<Pointer> arguments,
       Pointer<Pointer> exception) {
     final channelFunctions =
-        JavascriptRuntime.channelFunctionsRegistered[getEngineInstanceId()]!;
+        JavascriptRuntime.channelFunctionsRegistered[getEngineInstanceId()];
+    if (channelFunctions == null) return nullptr;
 
     String channelName = _getJsValue(arguments[0]);
     String message = _getJsValue(arguments[1]);
 
     if (channelFunctions.containsKey(channelName)) {
       final result = channelFunctions[channelName]!.call(jsonDecode(message));
+      if (_disposed) return nullptr;
       try {
         if (result is Future) {
           return _constructPromiseFor(result);

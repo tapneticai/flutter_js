@@ -1,3 +1,9 @@
+# 0.8.7 (tapneticai fork)
+JavascriptCore: route each native `sendMessage` call to the runtime that owns the calling context
+instead of the runtime created last, unregister a runtime on dispose, and ignore evaluations after
+dispose. Upstream crashed (EXC_BAD_ACCESS in JSC::JSLock) when a newer runtime was disposed while an
+older one was still running scripts.
+
 # 0.8.7
 Fix performance issue in toUTF8 method
 
